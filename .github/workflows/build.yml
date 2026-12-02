@@ -1,0 +1,342 @@
+name: Build Jarvis
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/jarvis/app
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Jarvis"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.jarvis.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.jarvis.app"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.SEND_SMS" />
+              <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="android.permission.SET_ALARM" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+              </queries>
+              <application
+                  android:label="Jarvis"
+                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".JarvisService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/jarvis/app/MainActivity.kt <<'EOF'
+          package com.jarvis.app
+
+          import android.Manifest.permission.*
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.PowerManager
+          import android.provider.Settings
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private val perms = listOfNotNull(
+                  RECORD_AUDIO, CALL_PHONE, SEND_SMS, READ_CONTACTS,
+                  if (Build.VERSION.SDK_INT >= 33) POST_NOTIFICATIONS else null
+              )
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val p = getSharedPreferences("j", 0)
+                  val key = EditText(this).apply { hint = "Anthropic API key"; setText(p.getString("key", "")) }
+                  val btn = Button(this).apply {
+                      text = "Start Jarvis"
+                      setOnClickListener {
+                          p.edit().putString("key", key.text.toString().trim()).apply()
+                          go()
+                      }
+                  }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                      addView(key); addView(btn)
+                  })
+              }
+
+              // Press the button again after each permission screen until Jarvis starts.
+              private fun go() {
+                  val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                  when {
+                      missing.isNotEmpty() -> requestPermissions(missing.toTypedArray(), 1)
+                      !Settings.canDrawOverlays(this) -> startActivity(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      !getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName) ->
+                          startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                              Uri.parse("package:$packageName")))
+                      else -> {
+                          startForegroundService(Intent(this, JarvisService::class.java))
+                          Toast.makeText(this, "Jarvis चालू है", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/jarvis/app/JarvisService.kt <<'EOF'
+          package com.jarvis.app
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.net.Uri
+          import android.os.*
+          import android.provider.AlarmClock
+          import android.provider.ContactsContract.CommonDataKinds.Phone
+          import android.speech.*
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.telecom.TelecomManager
+          import android.telephony.SmsManager
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.Locale
+
+          class JarvisService : Service() {
+              private val h = Handler(Looper.getMainLooper())
+              private lateinit var sr: SpeechRecognizer
+              private var tts: TextToSpeech? = null
+              private var wl: PowerManager.WakeLock? = null
+              private var ttsReady = false
+              private var awaiting = false
+              private val wake = listOf("jarvis", "जारविस", "जार्विस", "जरविस", "जार्वीस", "જાર્વિસ", "જારવિસ")
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  val ch = "jarvis"
+                  getSystemService(NotificationManager::class.java)
+                      .createNotificationChannel(NotificationChannel(ch, "Jarvis", NotificationManager.IMPORTANCE_LOW))
+                  startForeground(
+                      1,
+                      Notification.Builder(this, ch).setContentTitle("Jarvis सुन रहा है")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now).build(),
+                      ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                  )
+                  if (::sr.isInitialized) return START_STICKY
+
+                  wl = getSystemService(PowerManager::class.java)
+                      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:w").also { it.acquire() }
+                  tts = TextToSpeech(this) { ttsReady = it == TextToSpeech.SUCCESS }
+                  tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                      override fun onStart(u: String?) {}
+                      override fun onDone(u: String?) { h.post { listen() } }
+                      override fun onError(u: String?) { h.post { listen() } }
+                  })
+                  sr = SpeechRecognizer.createSpeechRecognizer(this)
+                  sr.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(p: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(v: Float) {}
+                      override fun onBufferReceived(b: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onPartialResults(p: Bundle?) {}
+                      override fun onEvent(t: Int, p: Bundle?) {}
+                      override fun onError(e: Int) { h.postDelayed({ listen() }, 400) }
+                      override fun onResults(r: Bundle?) {
+                          val text = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                          val low = text.lowercase()
+                          val w = wake.firstOrNull { low.contains(it) }
+                          val cmd = when {
+                              awaiting && text.isNotBlank() -> text
+                              w != null -> text.substring(minOf(text.length, low.indexOf(w) + w.length)).trim()
+                              else -> null
+                          }
+                          if (cmd == null) { listen(); return }
+                          if (cmd.isBlank()) { awaiting = true; say("हाँ, बोलिए", "hi"); return }
+                          awaiting = false
+                          Thread { handle(cmd) }.start()
+                      }
+                  })
+                  listen()
+                  return START_STICKY
+              }
+
+              private fun listen() {
+                  try {
+                      sr.cancel()
+                      sr.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                          putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayOf("gu-IN", "en-IN"))
+                      })
+                  } catch (e: Exception) { h.postDelayed({ listen() }, 1000) }
+              }
+
+              private fun handle(cmd: String) {
+                  var reply = "ठीक है"
+                  var lang = "hi"
+                  try {
+                      val j = JSONObject(ask(cmd))
+                      reply = j.optString("reply", reply)
+                      lang = j.optString("lang", "hi")
+                      act(j)
+                  } catch (e: Exception) { reply = "कुछ गड़बड़ हो गई" }
+                  h.post { say(reply, lang) }
+              }
+
+              private fun launcherApps() = packageManager.queryIntentActivities(
+                  Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
+              )
+
+              private fun ask(cmd: String): String {
+                  val apps = launcherApps().joinToString(", ") { it.loadLabel(packageManager) }
+                  val sys = "You are Jarvis, a voice assistant on the user's Android phone. The user speaks Hindi, " +
+                      "Gujarati or English. Reply ONLY with one JSON object: " +
+                      "{\"action\":\"open_app|search_web|youtube|call|sms|alarm|answer\",\"app\":\"exact name from the list\"," +
+                      "\"query\":\"\",\"contact\":\"name or number\",\"text\":\"sms text\",\"hour\":0,\"minute\":0," +
+                      "\"reply\":\"very short spoken reply in the user's language\",\"lang\":\"hi|gu|en\"}. " +
+                      "hour is 24-hour. For questions use action answer and put the answer in reply. " +
+                      "Installed apps: " + apps
+                  val body = JSONObject().put("model", "claude-haiku-5-5").put("max_tokens", 300).put("system", sys)
+                      .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", cmd)))
+                  val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.doOutput = true
+                  c.setRequestProperty("x-api-key", getSharedPreferences("j", 0).getString("key", ""))
+                  c.setRequestProperty("anthropic-version", "2023-06-01")
+                  c.setRequestProperty("content-type", "application/json")
+                  c.outputStream.use { it.write(body.toString().toByteArray()) }
+                  val t = JSONObject(c.inputStream.bufferedReader().readText())
+                      .getJSONArray("content").getJSONObject(0).getString("text")
+                  return t.substring(t.indexOf('{'), t.lastIndexOf('}') + 1)
+              }
+
+              @Suppress("DEPRECATION")
+              private fun act(j: JSONObject) {
+                  fun go(i: Intent) = startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  when (j.optString("action")) {
+                      "open_app" -> {
+                          val n = j.optString("app").lowercase()
+                          launcherApps().firstOrNull { it.loadLabel(packageManager).toString().lowercase().contains(n) }
+                              ?.let { go(packageManager.getLaunchIntentForPackage(it.activityInfo.packageName)!!) }
+                      }
+                      "search_web" -> go(Intent(Intent.ACTION_VIEW,
+                          Uri.parse("https://www.google.com/search?q=" + Uri.encode(j.optString("query")))))
+                      "youtube" -> go(Intent(Intent.ACTION_VIEW,
+                          Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(j.optString("query")))))
+                      "call" -> number(j.optString("contact"))?.let {
+                          getSystemService(TelecomManager::class.java).placeCall(Uri.fromParts("tel", it, null), Bundle())
+                      }
+                      "sms" -> number(j.optString("contact"))?.let {
+                          val sm = if (Build.VERSION.SDK_INT >= 31) getSystemService(SmsManager::class.java)
+                                   else SmsManager.getDefault()
+                          sm.sendTextMessage(it, null, j.optString("text"), null, null)
+                      }
+                      "alarm" -> go(Intent(AlarmClock.ACTION_SET_ALARM)
+                          .putExtra(AlarmClock.EXTRA_HOUR, j.optInt("hour"))
+                          .putExtra(AlarmClock.EXTRA_MINUTES, j.optInt("minute"))
+                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+                  }
+              }
+
+              private fun number(who: String): String? {
+                  if (who.any { it.isDigit() } && who.none { it.isLetter() }) return who
+                  return contentResolver.query(
+                      Phone.CONTENT_URI, arrayOf(Phone.NUMBER),
+                      "${Phone.DISPLAY_NAME} LIKE ?", arrayOf("%$who%"), null
+                  )?.use { if (it.moveToFirst()) it.getString(0) else null }
+              }
+
+              private fun say(t: String, lang: String) {
+                  if (!ttsReady) { listen(); return }
+                  tts?.setLanguage(Locale(lang, "IN"))
+                  tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u")
+              }
+
+              override fun onDestroy() {
+                  if (::sr.isInitialized) sr.destroy()
+                  tts?.shutdown()
+                  wl?.release()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
